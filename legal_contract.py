@@ -154,7 +154,9 @@ class ProviderError(Exception):
 
 
 class QuotaError(Exception):
-    pass
+    def __init__(self, message, retry_seconds=None):
+        super().__init__(message)
+        self.retry_seconds = retry_seconds
 
 
 class ReviewDeadlineExceeded(Exception):
@@ -508,11 +510,15 @@ class Scheduler:
             if self.waited + delay > MAX_WAIT:
                 raise QuotaError(
                     "Quota waiting budget exhausted. "
-                    "Checkpoint preserved."
+                    "Checkpoint preserved.",
+                    retry_seconds=delay,
                 )
 
             if delay + 5 >= self.time_left():
-                raise QuotaError("Provider cooldown exceeds the remaining review time. Resume after quota resets.")
+                raise QuotaError(
+                    "Provider cooldown exceeds the remaining review time.",
+                    retry_seconds=delay,
+                )
 
             print(
                 f"  Waiting for quota: {delay:.1f}s"
@@ -3374,6 +3380,7 @@ def execute(args):
 
         return
 
+    retry_seconds = None
     if not args.report_only:
 
         try:
@@ -3417,13 +3424,19 @@ def execute(args):
             ReviewDeadlineExceeded
         ) as exc:
 
+            if isinstance(exc, QuotaError):
+                retry_seconds = exc.retry_seconds
+            elif isinstance(exc, ReviewDeadlineExceeded):
+                retry_seconds = 5
+
             web_event(
                 "review_paused",
                 reason={
                     QuotaError: "quota_exhausted",
                     ReviewDeadlineExceeded: "time_budget",
                 }.get(type(exc), "provider_error"),
-                message=safe_error(exc)
+                message=safe_error(exc),
+                retry_seconds=retry_seconds,
             )
 
             print(

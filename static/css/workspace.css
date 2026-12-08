@@ -281,3 +281,30 @@
 .chat-panel { min-height: 0; }
 .chat-panel .messages { max-height: min(55vh, 620px); }
 .chat-panel .chat-form { position: relative; bottom: auto; }
+
+.quota-panel {
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px 20px;
+  padding: 14px 16px;
+  border: 1px solid var(--bronze);
+  border-left: 4px solid var(--gold);
+  background: #f3ead6;
+  color: #481c24;
+  font-size: 13px;
+}
+
+.quota-panel small {
+  display: block;
+  margin: 3px 0 0;
+  color: #66564a;
+  font-size: 11px;
+}
+
+.quota-panel #quota-countdown {
+  padding: 5px 11px;
+  background: var(--parchment);
+  border: 1px solid var(--bronze);
+  font-size: 16px;
+  font-variant-numeric: tabular-nums;
+}

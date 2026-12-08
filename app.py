@@ -156,7 +156,7 @@ async def contract_detail(contract_id:str,user=Depends(current_user)):
     if c.get("active_job_id"):
         j=mark_stale_job(db,db.review_jobs.find_one({"_id":c["active_job_id"],"user_id":user["_id"],"contract_id":c["_id"]}))
         if j:
-            result["job"]={k:j.get(k) for k in ("status","current_stage","total_stages","completed_stages","overall_progress","total_clauses","primary_completed_clauses","independent_completed_clauses","primary_total_batches","primary_completed_batches","independent_total_batches","independent_completed_batches","current_model","model_fallback_active","started_at","updated_at","completed_at","paused_at","elapsed_seconds","estimated_remaining_min_seconds","estimated_remaining_max_seconds","estimate_status","stage_statuses","stage_durations","quota_wait_until","quota_wait_seconds","current_model","model_fallback_active","error_message")}
+            result["job"]={k:j.get(k) for k in ("status","current_stage","total_stages","completed_stages","overall_progress","total_clauses","primary_completed_clauses","independent_completed_clauses","primary_total_batches","primary_completed_batches","independent_total_batches","independent_completed_batches","current_model","model_fallback_active","started_at","updated_at","completed_at","paused_at","elapsed_seconds","estimated_remaining_min_seconds","estimated_remaining_max_seconds","estimate_status","stage_statuses","stage_durations","quota_wait_until","quota_retry_reason","quota_wait_seconds","current_model","model_fallback_active","error_message")}
             result["status"]=j.get("status",result["status"])
             result["job"]["job_id"]=str(j["_id"])
     if c.get("active_report_id"):
@@ -188,7 +188,7 @@ async def delete_contract(contract_id:str,request:Request,user=Depends(current_u
 async def job_status(job_id:str,user=Depends(current_user)):
     db=get_db();j=mark_stale_job(db,db.review_jobs.find_one({"_id":oid(job_id),"user_id":user["_id"]}))
     if not j:raise HTTPException(404,"Job not found.")
-    keys=("status","current_stage","total_stages","completed_stages","overall_progress","total_clauses","primary_completed_clauses","independent_completed_clauses","primary_total_batches","primary_completed_batches","independent_total_batches","independent_completed_batches","current_model","model_fallback_active","started_at","updated_at","completed_at","paused_at","elapsed_seconds","estimated_remaining_min_seconds","estimated_remaining_max_seconds","estimate_status","stage_statuses","stage_durations","quota_wait_until","quota_wait_seconds","current_model","model_fallback_active","error_message")
+    keys=("status","current_stage","total_stages","completed_stages","overall_progress","total_clauses","primary_completed_clauses","independent_completed_clauses","primary_total_batches","primary_completed_batches","independent_total_batches","independent_completed_batches","current_model","model_fallback_active","started_at","updated_at","completed_at","paused_at","elapsed_seconds","estimated_remaining_min_seconds","estimated_remaining_max_seconds","estimate_status","stage_statuses","stage_durations","quota_wait_until","quota_retry_reason","quota_wait_seconds","current_model","model_fallback_active","error_message")
     return {"id":str(j["_id"]),"contract_id":str(j["contract_id"]),**{k:j.get(k) for k in keys}}
 @app.get("/api/jobs/{job_id}/events")
 async def job_events(job_id:str,request:Request,user=Depends(current_user)):
@@ -198,7 +198,7 @@ async def job_events(job_id:str,request:Request,user=Depends(current_user)):
             if await request.is_disconnected():break
             j=get_db().review_jobs.find_one({"_id":jid,"user_id":user["_id"]})
             if not j:yield "event: error\ndata: {}\n\n";break
-            keys=("status","current_stage","total_stages","completed_stages","overall_progress","total_clauses","primary_completed_clauses","independent_completed_clauses","primary_total_batches","primary_completed_batches","independent_total_batches","independent_completed_batches","elapsed_seconds","estimated_remaining_min_seconds","estimated_remaining_max_seconds","estimate_status","stage_statuses","quota_wait_until","quota_wait_seconds","current_model","model_fallback_active","error_message")
+            keys=("status","current_stage","total_stages","completed_stages","overall_progress","total_clauses","primary_completed_clauses","independent_completed_clauses","primary_total_batches","primary_completed_batches","independent_total_batches","independent_completed_batches","elapsed_seconds","estimated_remaining_min_seconds","estimated_remaining_max_seconds","estimate_status","stage_statuses","quota_wait_until","quota_retry_reason","quota_wait_seconds","current_model","model_fallback_active","error_message")
             info={k:j.get(k) for k in keys}
             import json;yield "data: "+json.dumps(jsonable_encoder(info))+"\n\n"
             if j["status"] in {"complete","partial","paused","incomplete","failed","interrupted","indexing_failed"}:break
@@ -207,7 +207,7 @@ async def job_events(job_id:str,request:Request,user=Depends(current_user)):
 @app.post("/api/contracts/{contract_id}/resume")
 async def resume(contract_id:str,request:Request,user=Depends(current_user)):
     require_csrf(request);db=get_db();c=own_contract(db,user,contract_id)
-    active=db.review_jobs.find_one({"contract_id":c["_id"],"user_id":user["_id"],"status":{"$in":["queued","running","claiming","waiting_quota","indexing"]}})
+    active=db.review_jobs.find_one({"contract_id":c["_id"],"user_id":user["_id"],"status":{"$in":["queued","running","claiming","waiting_quota","quota_scheduled","indexing"]}})
     if active:raise HTTPException(409,"This review is already processing.")
     resumable = c.get("status") in {"failed", "incomplete", "partial", "paused", "interrupted"}
     if c.get("status") == "indexing_failed":

@@ -42,20 +42,16 @@ def estimate_remaining(job):
     if job.get("status") in {"complete", "partial", "paused", "incomplete", "failed", "interrupted", "indexing_failed"}:
         return None, None, "stopped"
     until=job.get("quota_wait_until")
-    if until:
-        seconds=max(0,(until-now()).total_seconds())
-        if seconds: return None,None,"Waiting for provider quota"
     samples=job.get("batch_duration_samples",[])[-12:] or job.get("historical_batch_duration_samples",[])[-24:]
     if not samples: samples=job.get("api_request_duration_samples",[])[-12:]
-    if not samples: return None,None,"Calculating estimated time..."
+    if not samples: return None,None,"Waiting for provider quota" if until else "Calculating estimated time..."
     mean=statistics.mean(samples)
     batches=max(0,job.get("primary_total_batches",0)-job.get("primary_completed_batches",0))+max(0,job.get("independent_total_batches",0)-job.get("independent_completed_batches",0))
     remaining=batches*mean
     for key,stage in (("report","report"),("mongo","mongo"),("embeddings","embeddings"),("qdrant","qdrant"),("verification","verification")):
         if job.get("stage_statuses",{}).get(key)!="completed":
             remaining+=job.get("historical_stage_durations",{}).get(stage,0)
-    if until: remaining+=max(0,(until-now()).total_seconds())
-    return max(1,int(remaining*.8)),max(1,int(remaining*1.3)),"range"
+    return max(1,int(remaining*.8)),max(1,int(remaining*1.3)),("after_cooldown" if until else "range")
 
 def _store_progress(db,jid,cid,state):
     state["overall_progress"]=progress_percent(state)
@@ -73,7 +69,7 @@ def _store_progress(db,jid,cid,state):
         state["elapsed_frozen"]=True
     state["updated_at"]=now()
     db.review_jobs.update_one({"_id":jid},{"$set":{k:v for k,v in state.items() if k!="_id"}})
-    contract_fields={"status":state.get("status"),"processing_stage":state.get("current_stage"),"active_job_id":jid,"overall_progress":state["overall_progress"],"primary_coverage":state.get("primary_completed_clauses",0),"independent_coverage":state.get("independent_completed_clauses",0),"quota_waiting":state.get("status")=="waiting_quota","estimated_remaining_min_seconds":state.get("estimated_remaining_min_seconds"),"estimated_remaining_max_seconds":state.get("estimated_remaining_max_seconds"),"elapsed_seconds":state.get("elapsed_seconds"),"updated_at":now()}
+    contract_fields={"status":state.get("status"),"processing_stage":state.get("current_stage"),"active_job_id":jid,"overall_progress":state["overall_progress"],"primary_coverage":state.get("primary_completed_clauses",0),"independent_coverage":state.get("independent_completed_clauses",0),"quota_waiting":state.get("status") in {"waiting_quota", "quota_scheduled"},"estimated_remaining_min_seconds":state.get("estimated_remaining_min_seconds"),"estimated_remaining_max_seconds":state.get("estimated_remaining_max_seconds"),"elapsed_seconds":state.get("elapsed_seconds"),"updated_at":now()}
     db.contracts.update_one({"_id":cid},{"$set":contract_fields})
 
 def _historical_stats(db):
@@ -104,6 +100,10 @@ async def process(job):
     base=Path(job["work_dir"]); source=base/"source"/contract["safe_filename"]; output=base/"engine"
     state={**job,"status":"running","current_stage":"Text extraction","started_at":now(),"paused_at":None,"quota_wait_until":None,"elapsed_frozen":False,"stage_statuses":job.get("stage_statuses",{"validation":"completed","extraction":"pending","inventory":"pending","primary":"pending","independent":"pending","report":"pending","mongo":"pending","embeddings":"pending","qdrant":"pending","verification":"pending"}),"stage_durations":job.get("stage_durations",{}),"batch_duration_samples":job.get("batch_duration_samples",[]),"api_request_duration_samples":job.get("api_request_duration_samples",[]),"total_stages":10,"accumulated_processing_seconds":int(job.get("accumulated_processing_seconds",0))}
     historical_batches,historical_stages=_historical_stats(db)
+    if job.get("quota_retry_scheduled"):
+        state["accumulated_processing_seconds"] = int(job.get("elapsed_seconds", 0))
+    state["quota_retry_scheduled"] = False
+    state["quota_retry_reason"] = None
     state["error_message"] = None
     state["heartbeat_at"] = now()
     state["historical_batch_duration_samples"]=historical_batches
@@ -111,6 +111,7 @@ async def process(job):
     _store_progress(db,jid,cid,state)
     proc=None;heartbeat_task=None
     try:
+        retry_at = None
         quota_paused=bool(job.get("quota_paused"))
         saved=job.get("pending_report_dir")
         if saved:
@@ -119,6 +120,9 @@ async def process(job):
             if not json_path.is_file() or not pdf_path.is_file():
                 raise RuntimeError("Saved report artifacts unavailable.")
         else:
+            if not source.is_file():
+                state["error_message"] = "The temporary source expired. Upload the contract again to restart review."
+                raise FileNotFoundError("Temporary review source is unavailable.")
             proc=run_engine(source,output,resume=bool(job.get("resume")))
             engine_deadline = time.monotonic() + 220
             engine_error = None
@@ -187,6 +191,11 @@ async def process(job):
                         state["status"]="running";state["quota_wait_until"]=None;state["current_stage"]=state.get("stage_before_quota") or "Primary legal analysis"
                     elif kind=="review_paused":
                         reason = event.get("reason")
+                        if event.get("retry_seconds"):
+                            retry_at = now() + timedelta(seconds=max(5, event["retry_seconds"]))
+                            state["quota_retry_reason"] = reason
+                            if state["current_stage"] != "Waiting for provider quota":
+                                state["stage_before_quota"] = state["current_stage"]
                         quota_paused = reason in {"quota_exhausted", "time_budget"}
                         state["quota_wait_until"] = None
                         state["status"] = "running"
@@ -220,6 +229,31 @@ async def process(job):
             _store_progress(db,jid,cid,state)
         report=json.loads(json_path.read_text())
         complete=report.get("status") in COMPLETE_REPORT_STATUSES
+        if retry_at and not complete:
+            coverage = report["coverage"]
+            state["primary_completed_clauses"] = coverage["primary"]
+            state["independent_completed_clauses"] = coverage["independent"]
+            state["pending_finding_count"] = len(coverage["pending_findings"])
+            progressed = any(
+                state.get(key, 0) > job.get(key, 0)
+                for key in ("primary_completed_clauses", "independent_completed_clauses")
+            ) or state["pending_finding_count"] < job.get("pending_finding_count", 0)
+            attempts = 0 if progressed else job.get("automatic_retry_streak", 0) + 1
+            if attempts < 3:
+                state.update(
+                    status="quota_scheduled",
+                    current_stage="Waiting to resume review",
+                    quota_wait_until=retry_at,
+                    quota_retry_scheduled=True,
+                    automatic_retry_streak=attempts,
+                    pending_report_dir=None,
+                    resume=True,
+                    error_message=None,
+                )
+                state["stage_statuses"]["report"] = "pending"
+                _store_progress(db, jid, cid, state)
+                return
+            state["error_message"] = "Automatic retries made no progress. Check Groq quota and resume when it is available."
         mongo_started=time.monotonic();state["current_stage"]="Saving processed report to MongoDB";state["stage_statuses"]["mongo"]="in_progress";_store_progress(db,jid,cid,state)
         version=(db.reports.find_one({"contract_id":cid},sort=[("report_version",-1)]) or {}).get("report_version",0)+1
         pdf_id=ObjectId(str(jid))
@@ -354,7 +388,11 @@ async def worker_loop(stop):
                 for item in expired:
                     if item.get("work_dir"): shutil.rmtree(item["work_dir"],ignore_errors=True)
                 last_cleanup=now()
-            job=db.review_jobs.find_one_and_update({"status":"queued"},{"$set":{"status":"claiming","updated_at":now()}},sort=[("created_at",1)],return_document=True)
+            job=db.review_jobs.find_one_and_update(
+                {"$or": [{"status": "queued"}, {"status": "quota_scheduled", "quota_wait_until": {"$lte": now()}}]},
+                {"$set": {"status": "claiming", "updated_at": now()}},
+                sort=[("created_at",1)], return_document=True,
+            )
             if job:
                 if job.get("index_retry_only"): await process_index_only(job)
                 else: await process(job)
