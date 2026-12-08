@@ -1,0 +1,17 @@
+.auth-body {
+  background: var(--ivory);
+}
+
+.auth-card {
+  background: var(--parchment);
+}
+
+.auth-story {
+  padding: clamp(28px, 5vw, 60px);
+}
+
+@media (max-width: 620px) {
+  .auth-story {
+    padding: 28px 23px;
+  }
+}

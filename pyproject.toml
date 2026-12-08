@@ -1,0 +1,29 @@
+[project]
+name = "legal-contract-review"
+version = "0.1.0"
+description = "Evidence-grounded AI-assisted contract review"
+requires-python = ">=3.11,<3.12"
+dependencies = [
+  "fastapi>=0.115.0",
+  "uvicorn[standard]>=0.30.0",
+  "pymongo>=4.9.0",
+  "python-multipart>=0.0.12",
+  "argon2-cffi>=23.1.0",
+  "jinja2>=3.1.4",
+  "email-validator>=2.2.0",
+  "groq>=0.31.0",
+  "langgraph>=0.6.0",
+  "pydantic>=2.10.0",
+  "pymupdf>=1.25.0",
+  "python-docx>=1.1.2",
+  "python-dotenv>=1.0.1",
+  "pytesseract>=0.3.13",
+  "reportlab>=4.2.5",
+  "sentence-transformers>=3.3.1",
+  "qdrant-client>=1.12.1",
+  "pillow>=13.0.0",
+  "tiktoken>=0.14.0",
+]
+
+[tool.uv]
+package = false

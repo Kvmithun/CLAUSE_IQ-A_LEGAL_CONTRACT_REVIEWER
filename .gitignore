@@ -1,0 +1,14 @@
+.env
+.env.*
+!.env.example
+__pycache__/
+*.py[cod]
+.venv/
+reviews/**
+!reviews/.gitkeep
+*.pdf
+*.docx
+.idea/
+temp/**
+!temp/.gitkeep
+*.log
