@@ -1,6 +1,3 @@
-.env
-.env.*
-!.env.example
 __pycache__/
 *.py[cod]
 .venv/
@@ -12,3 +9,6 @@ reviews/**
 temp/**
 !temp/.gitkeep
 *.log
+.env
+.env.*
+!.env.example
