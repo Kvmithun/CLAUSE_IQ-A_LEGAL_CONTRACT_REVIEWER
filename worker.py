@@ -12,6 +12,20 @@ logger=logging.getLogger(__name__)
 
 STAGES=["Validating document","Extracting contract text","Building clause inventory","Primary legal analysis","Independent legal review","Generating report","Saving processed report to MongoDB","Generating embeddings","Indexing processed report in Qdrant","Ready for questions"]
 WEIGHTS={"validation":2,"extraction":3,"inventory":5,"primary":35,"independent":35,"report":5,"mongo":3,"embeddings":5,"qdrant":5,"verification":2}
+COMPLETE_REPORT_STATUSES = {"COMPLETE_INDEPENDENT_REVIEW", "COMPLETE_WITH_UNRESOLVED_ISSUES"}
+
+
+def defer_partial_index(db, jid, cid, report_id, state, quota_paused=False):
+    db.reports.update_one({"_id": report_id}, {"$set": {"indexing_status": "deferred", "updated_at": now()}})
+    state["stage_statuses"]["mongo"] = "completed"
+    state.update(
+        status="paused" if quota_paused else "partial",
+        current_stage="Review incomplete",
+        quota_wait_until=None,
+        paused_at=now(),
+        error_message=state.get("error_message") or "Resume the remaining review before indexing the report.",
+    )
+    _store_progress(db, jid, cid, state)
 
 def progress_percent(job):
     state=job.get("stage_statuses",{})
@@ -205,7 +219,7 @@ async def process(job):
             state["pending_report_dir"]=str(run_dir)
             _store_progress(db,jid,cid,state)
         report=json.loads(json_path.read_text())
-        complete=report.get("status") in {"COMPLETE_INDEPENDENT_REVIEW","COMPLETE_WITH_UNRESOLVED_ISSUES"}
+        complete=report.get("status") in COMPLETE_REPORT_STATUSES
         mongo_started=time.monotonic();state["current_stage"]="Saving processed report to MongoDB";state["stage_statuses"]["mongo"]="in_progress";_store_progress(db,jid,cid,state)
         version=(db.reports.find_one({"contract_id":cid},sort=[("report_version",-1)]) or {}).get("report_version",0)+1
         pdf_id=ObjectId(str(jid))
@@ -222,6 +236,9 @@ async def process(job):
         state["stage_durations"]["mongo"]=round(time.monotonic()-mongo_started,2)
         state["report_id"]=rid
         db.contracts.update_one({"_id":cid},{"$set":{"active_report_id":rid,"contract_type":report.get("contract_type","Unknown"),"review_version":version,"status":"indexing","updated_at":now()}})
+        if not complete:
+            defer_partial_index(db, jid, cid, rid, state, quota_paused)
+            return
         state["stage_statuses"]["mongo"]="completed";state["current_stage"]="Generating embeddings";state["status"]="indexing";_store_progress(db,jid,cid,state)
         async def index_heartbeat():
             while state.get("status")=="indexing":
@@ -291,6 +308,10 @@ async def process_index_only(job):
     report=db.reports.find_one({"_id":contract["active_report_id"],"user_id":uid,"contract_id":cid})
     if not report: return
     state={**job,"status":"indexing","current_stage":"Generating embeddings","started_at":now(),"elapsed_frozen":False,"accumulated_processing_seconds":int(job.get("accumulated_processing_seconds",0)),"stage_statuses":job.get("stage_statuses",{}),"stage_durations":job.get("stage_durations",{}),"total_stages":10}
+    if report.get("review_status") not in COMPLETE_REPORT_STATUSES:
+        state["error_message"] = None
+        defer_partial_index(db, jid, cid, report["_id"], state, job.get("quota_paused", False))
+        return
     _store_progress(db,jid,cid,state)
     def on_progress(stage_name,count):
         key={"embeddings_generated":"embeddings","qdrant_indexed":"qdrant","final_verified":"verification"}.get(stage_name,"verification")

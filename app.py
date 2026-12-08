@@ -16,7 +16,7 @@ from pymongo.errors import DuplicateKeyError
 from auth import current_user, create_session, require_csrf, logout, hasher, normalize_email, rate_limit, token_hash, COOKIE
 from database import get_db, fs, now
 from review_service import validate_document
-from worker import worker_loop
+from worker import COMPLETE_REPORT_STATUSES, worker_loop
 
 load_dotenv()
 BASE=Path(__file__).parent
@@ -65,9 +65,7 @@ def report_is_ready(contract, report):
     return (
         contract.get("status") == "complete"
         and report is not None
-        and report.get("review_status") in {
-            "COMPLETE_INDEPENDENT_REVIEW", "COMPLETE_WITH_UNRESOLVED_ISSUES"
-        }
+        and report.get("review_status") in COMPLETE_REPORT_STATUSES
         and report.get("indexing_status") == "completed"
     )
 
@@ -211,7 +209,14 @@ async def resume(contract_id:str,request:Request,user=Depends(current_user)):
     require_csrf(request);db=get_db();c=own_contract(db,user,contract_id)
     active=db.review_jobs.find_one({"contract_id":c["_id"],"user_id":user["_id"],"status":{"$in":["queued","running","claiming","waiting_quota","indexing"]}})
     if active:raise HTTPException(409,"This review is already processing.")
-    if c.get("status") not in {"failed","incomplete","partial","paused","interrupted"}:raise HTTPException(409,"This review cannot be resumed in its current state.")
+    resumable = c.get("status") in {"failed", "incomplete", "partial", "paused", "interrupted"}
+    if c.get("status") == "indexing_failed":
+        saved_report = db.reports.find_one(
+            {"_id": c.get("active_report_id"), "user_id": user["_id"], "contract_id": c["_id"]},
+            {"review_status": 1},
+        )
+        resumable = saved_report is not None and saved_report.get("review_status") not in COMPLETE_REPORT_STATUSES
+    if not resumable:raise HTTPException(409,"This review cannot be resumed in its current state.")
     old=db.review_jobs.find_one({"contract_id":c["_id"],"user_id":user["_id"]},sort=[("created_at",-1)])
     if not old or not (Path(old["work_dir"])/"source"/c["safe_filename"]).exists():raise HTTPException(409,"The temporary source needed for checkpoint recovery has expired.")
     if old.get("pending_report_dir") and old.get("stage_statuses",{}).get("mongo")!="completed":
@@ -242,6 +247,9 @@ async def report_pdf(contract_id:str,request:Request,user=Depends(current_user))
 async def retry_index(contract_id:str,request:Request,user=Depends(current_user)):
     require_csrf(request);db=get_db();c=own_contract(db,user,contract_id);r=db.reports.find_one({"_id":c.get("active_report_id"),"user_id":user["_id"],"contract_id":c["_id"]})
     if not r:raise HTTPException(404,"Report not available.")
+    if r.get("review_status") not in COMPLETE_REPORT_STATUSES:
+        resumed = await resume(contract_id, request, user)
+        return {"ok": True, "resumed": True, **resumed}
     from rag_service import index_report
     job=db.review_jobs.find_one({"_id":c.get("active_job_id"),"user_id":user["_id"],"contract_id":c["_id"]})
     if job: db.review_jobs.update_one({"_id":job["_id"]},{"$set":{"status":"indexing","current_stage":"Generating embeddings","updated_at":now()}})

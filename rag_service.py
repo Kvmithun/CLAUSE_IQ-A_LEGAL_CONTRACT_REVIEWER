@@ -1,8 +1,11 @@
 """Local embeddings, contract-scoped Qdrant indexing and retrieval."""
 import os, re, uuid
+from threading import Lock
 from qdrant_client import QdrantClient, models
 
 _model=None; _client=None
+_resources_lock = Lock()
+DEFAULT_EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
 FILTER_INDEXES = {
     "user_id": models.PayloadSchemaType.KEYWORD,
     "contract_id": models.PayloadSchemaType.KEYWORD,
@@ -10,20 +13,44 @@ FILTER_INDEXES = {
     "report_version": models.PayloadSchemaType.INTEGER,
 }
 
+class MiniLMOnnx:
+    def __init__(self):
+        from fastembed import TextEmbedding
+
+        self.model = TextEmbedding(DEFAULT_EMBEDDING_MODEL, threads=1)
+
+    def get_sentence_embedding_dimension(self):
+        return 384
+
+    def encode(self, documents, normalize_embeddings=True):
+        from numpy import stack
+
+        single = isinstance(documents, str)
+        vectors = stack(list(self.model.embed([documents] if single else documents, batch_size=4)))
+        return vectors[0] if single else vectors
+
+
 def resources():
-    global _model,_client
-    if _model is None:
-        from sentence_transformers import SentenceTransformer
-        model_name = os.getenv("EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
-        try:
-            _model = SentenceTransformer(model_name, device="cpu", local_files_only=True)
-        except OSError:
-            _model = SentenceTransformer(model_name, device="cpu")
-    if _client is None:
-        url=os.getenv("QDRANT_URL","").strip(); key=os.getenv("QDRANT_API_KEY","").strip()
-        if not url or url.startswith("YOUR_"): raise RuntimeError("Qdrant is not configured.")
-        _client=QdrantClient(url=url,api_key=key or None,timeout=20)
-    return _model,_client
+    global _model, _client
+    with _resources_lock:
+        if _client is None:
+            url = os.getenv("QDRANT_URL", "").strip()
+            key = os.getenv("QDRANT_API_KEY", "").strip()
+            if not url or url.startswith("YOUR_"):
+                raise RuntimeError("Qdrant is not configured.")
+            _client = QdrantClient(url=url, api_key=key or None, timeout=20)
+        if _model is None:
+            model_name = os.getenv("EMBEDDING_MODEL", DEFAULT_EMBEDDING_MODEL)
+            if os.getenv("RENDER") == "true" and model_name == DEFAULT_EMBEDDING_MODEL:
+                _model = MiniLMOnnx()
+            else:
+                from sentence_transformers import SentenceTransformer
+
+                try:
+                    _model = SentenceTransformer(model_name, device="cpu", local_files_only=True)
+                except OSError:
+                    _model = SentenceTransformer(model_name, device="cpu")
+        return _model, _client
 
 def chunks(report):
     result=[]
